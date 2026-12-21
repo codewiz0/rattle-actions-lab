@@ -27,7 +27,7 @@ configure() {
     mem_gib="$(awk '/^MemTotal:/{ printf "%d", $2/1048576 }' /proc/meminfo)"
     (( mem_gib >= 14 )) || fail "Expected a standard public runner with about 16 GB physical memory."
     [[ -d /mnt && ! -e "$base" ]] || fail "Expected a fresh per-run directory on /mnt."
-    disk="$(df -BP1 /mnt | awk 'NR==2 {print $4}')"
+    disk="$(df -P -B1 /mnt | awk 'NR==2 {print $4}')"
     [[ "$disk" =~ ^[0-9]+$ ]] || fail "Could not measure free bytes on /mnt."
     echo "Runner preflight: $(nproc) logical CPU; ${mem_gib} GiB floor memory; $disk free bytes on /mnt."
     (( disk >= (SWAP_GIB + WORK_GIB) * gib )) ||
