@@ -1,0 +1,43 @@
+name: Build Rattle research lab
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-rattle-lab
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    if: github.event.repository.visibility == 'public' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Check out this public template
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check free resources and prepare disposable swap
+        run: bash scripts/hosted.sh configure
+      - name: Bootstrap pinned official sources and verify stage equality
+        run: bash scripts/hosted.sh build
+      - name: Compile and run the trusted upstream fixture
+        run: bash scripts/hosted.sh smoke
+      - name: Pack verified compiler, notes and smoke output
+        run: bash scripts/hosted.sh pack
+      - name: Save one small, short-lived toolkit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rattle-linux-x64
+          path: |
+            ${{ env.RATTLE_LAB_BASE }}/output/rattle-linux-x64.tar.zst
+            ${{ env.RATTLE_LAB_BASE }}/output/rattle-linux-x64.tar.zst.sha256
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          archive: true
+      - name: Tear down only this job's swap file
+        if: always()
+        run: bash scripts/hosted.sh cleanup
