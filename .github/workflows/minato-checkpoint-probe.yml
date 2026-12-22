@@ -103,9 +103,8 @@ jobs:
           git init -q upstream
           cd upstream
           git remote add origin https://github.com/anthropics/rattle.git
-          git sparse-checkout init --cone
-          git sparse-checkout set antt rattle/bootstrap/image rattle/compiler/antt-facade
-          git fetch --quiet --filter=blob:none --depth=1 origin "$PIN"
+          # A full tree is required to resolve source symlinks for the image.
+          git fetch --quiet --depth=1 origin "$PIN"
           git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$PIN"
           test "$(git hash-object antt/Cargo.lock)" = "$LOCK_BLOB"
