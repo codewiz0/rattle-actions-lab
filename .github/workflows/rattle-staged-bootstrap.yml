@@ -1,0 +1,307 @@
+name: Rattle staged production bootstrap
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: manual-rattle-lab
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  JOBS: "3"
+  CARGO_BUILD_JOBS: "4"
+jobs:
+  front:
+    if: github.repository == 'codewiz0/rattle-actions-lab' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    outputs:
+      sha: ${{ steps.pack1.outputs.sha }}
+      artifact_id: ${{ steps.up1.outputs.artifact-id }}
+    steps:
+      - name: Check out the exact workflow revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set wall-clock budget and preflight free standard machine
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          printf 'BUILD_START=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
+          bash scripts/hosted.sh configure
+      - name: Verify fixed source and hydrate Cargo from its lock on a fresh runner
+        timeout-minutes: 12
+        run: |
+          base="$RATTLE_LAB_BASE"
+          source scripts/constants.sh
+          [[ "$RATTLE_REF" == "3237c1496bb7566637d2bacf51c67d8c984d4e56" && "$BAZEL_VERSION" == "9.3.1" ]]
+          [[ "$RATTLE_EXPECTED_SHA" == "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0" ]]
+          export CARGO_HOME="$base/cargo-home" RUSTUP_HOME="$base/rustup-home" TMPDIR="$base/tmp"
+          mkdir -p "$TMPDIR" "$CARGO_HOME" "$RUSTUP_HOME" "$base/output"
+          src="$base/source"
+          git init --quiet "$src"
+          git -C "$src" remote add origin "$RATTLE_REPO"
+          git -C "$src" fetch --quiet --depth=1 origin "$RATTLE_REF"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "$src" rev-parse HEAD)" == "$RATTLE_REF" && ! -s "$src/.gitmodules" ]]
+          [[ "$(git -C "$src" hash-object antt/Cargo.lock)" == ea385ff15b282b24dc43e396b44bb9dab0989c52 ]]
+          grep -Fx "channel = \"$RUST_TOOLCHAIN\"" "$src/antt/rust-toolchain.toml"
+          [[ "$(cat "$src/rattle/.bazelversion")" == "$BAZEL_VERSION" ]]
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
+          (cd "$src/antt" && cargo fetch --locked)
+          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\nTMPDIR=%s\nROOT=%s\nPIN=%s\nWANTED=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" "$TMPDIR" "$src/rattle" "$RATTLE_REF" "$RATTLE_EXPECTED_SHA" >> "$GITHUB_ENV"
+          df -h "$base"; free -h
+      - name: Gather official redistribution notices before spending hours compiling
+        timeout-minutes: 12
+        run: |
+          cd "$ROOT"
+          # Official generator copies the licenses and notices of the pinned compiler and runtime.
+          CARGO_HOME="$RATTLE_LAB_BASE/notice-cargo" bash bootstrap/notices.sh
+          test -s build/notices/README.md
+          test -z "$(find build/notices ! -type f ! -type d -print -quit)"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -I 'zstd -3 -T2' -cf "$RATTLE_LAB_BASE/output/notices.tar.zst" -C build notices
+          test "$(stat -c %s "$RATTLE_LAB_BASE/output/notices.tar.zst")" -lt 12582912
+      - name: Run official Stage 0 and Stage 1; leave at least 20 minutes to save
+        run: |
+          remaining=$((BUILD_START + 334*60 - $(date +%s)))
+          (( remaining > 0 )) || { echo "Local safety cutoff reached; no incomplete outputs are promoted."; exit 1; }
+          timeout --signal=TERM --kill-after=45s "${remaining}s" bash -euo pipefail -s <<'BUILD_STEP'
+          cd "$ROOT"
+          export CARGO_NET_OFFLINE=true
+          source bootstrap/steps.sh
+          mkdir -p build/stage1
+          export ANTT_CACHE_DIR="$PWD/build/stage1/antt-cache"
+          echo "Stage 0 $(date -u +%FT%TZ)"
+          build_antt
+          generate_sources
+          bootstrap/mounts/generate.sh
+          echo "Stage 1 $(date -u +%FT%TZ)"
+          compile_with_antt build/stage1/bootstrap
+          require_plain_files build/stage1/bootstrap
+          test -x build/stage1/bootstrap
+          readelf -h build/stage1/bootstrap | grep -F 'Advanced Micro Devices X86-64'
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]]
+          echo "Stage 1 finished $(date -u +%FT%TZ)"
+          BUILD_STEP
+      - name: Package only complete Stage 1 outputs
+        id: pack1
+        env:
+          STAGE: "1"
+        timeout-minutes: 6
+        run: |
+          cd "$ROOT"
+          generated=(build/compiler/backend/abi/tables/listings/src/lib.rt build/compiler/proving/logic-hashes/src/lib.rt build/compiler/cli/source-hash/src/lib.rt)
+          if [[ "$STAGE" == 1 ]]; then payload=(build/stage1/bootstrap); else payload=(build/stage2/rattle build/cargo/x86_64-unknown-linux-musl/release/image); fi
+          out="$RATTLE_LAB_BASE/output"
+          printf '%s\n' "$PIN" "$GITHUB_RUN_ID" "$STAGE" > "$out/provenance"
+          files=("${payload[@]}" "${generated[@]}")
+          for f in "${files[@]}"; do test ! -L "$f" && test -f "$f" && test -s "$f" || exit 1; done
+          test -x "${payload[0]}"
+          test -s "$out/notices.tar.zst"
+          sha256sum "${files[@]}" > "$out/MEMBERS"
+          tar --no-recursion --owner=0 --group=0 --numeric-owner -I 'zstd -3 -T2' -cf "$out/checkpoint-$STAGE.tar.zst" "${files[@]}" -C "$out" MEMBERS provenance notices.tar.zst
+          arc="$out/checkpoint-$STAGE.tar.zst"
+          size=$(stat -c %s "$arc")
+          (( size <= 125829120 )) || { echo "Checkpoint is $size bytes, beyond the 120 MiB limit; not uploaded."; exit 1; }
+          hash=$(sha256sum "$arc" | cut -d' ' -f1)
+          printf 'sha=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+          echo "Stage $STAGE checkpoint: $size bytes, sha256=$hash, $(date -u +%FT%TZ)."
+          df -h "$ROOT"
+      - name: Upload completed stage 1 checkpoint
+        id: up1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rattle-stage1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RATTLE_LAB_BASE }}/output/checkpoint-1.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          archive: true
+      - name: Release disposable swap
+        if: always()
+        timeout-minutes: 2
+        run: bash scripts/hosted.sh cleanup
+  back:
+    needs: front
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    steps:
+      - name: Check out the exact workflow revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set wall-clock budget and preflight free standard machine
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          printf 'BUILD_START=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
+          bash scripts/hosted.sh configure
+      - name: Verify fixed source and hydrate Cargo from its lock on a fresh runner
+        timeout-minutes: 12
+        run: |
+          base="$RATTLE_LAB_BASE"
+          source scripts/constants.sh
+          [[ "$RATTLE_REF" == "3237c1496bb7566637d2bacf51c67d8c984d4e56" && "$BAZEL_VERSION" == "9.3.1" ]]
+          [[ "$RATTLE_EXPECTED_SHA" == "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0" ]]
+          export CARGO_HOME="$base/cargo-home" RUSTUP_HOME="$base/rustup-home" TMPDIR="$base/tmp"
+          mkdir -p "$TMPDIR" "$CARGO_HOME" "$RUSTUP_HOME" "$base/output"
+          src="$base/source"
+          git init --quiet "$src"
+          git -C "$src" remote add origin "$RATTLE_REPO"
+          git -C "$src" fetch --quiet --depth=1 origin "$RATTLE_REF"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "$src" rev-parse HEAD)" == "$RATTLE_REF" && ! -s "$src/.gitmodules" ]]
+          [[ "$(git -C "$src" hash-object antt/Cargo.lock)" == ea385ff15b282b24dc43e396b44bb9dab0989c52 ]]
+          grep -Fx "channel = \"$RUST_TOOLCHAIN\"" "$src/antt/rust-toolchain.toml"
+          [[ "$(cat "$src/rattle/.bazelversion")" == "$BAZEL_VERSION" ]]
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
+          (cd "$src/antt" && cargo fetch --locked)
+          printf 'CARGO_HOME=%s\nRUSTUP_HOME=%s\nTMPDIR=%s\nROOT=%s\nPIN=%s\nWANTED=%s\n' "$CARGO_HOME" "$RUSTUP_HOME" "$TMPDIR" "$src/rattle" "$RATTLE_REF" "$RATTLE_EXPECTED_SHA" >> "$GITHUB_ENV"
+          df -h "$base"; free -h
+      - name: Download the immutable Stage 1 artifact from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.front.outputs.artifact_id }}
+          path: ${{ env.RATTLE_LAB_BASE }}/transfer
+          merge-multiple: true
+      - name: Restore only complete checked artifacts and regenerate source mounts
+        env:
+          EXPECTED: ${{ needs.front.outputs.sha }}
+        timeout-minutes: 6
+        run: |
+          cd "$ROOT"
+          generated=(build/compiler/backend/abi/tables/listings/src/lib.rt build/compiler/proving/logic-hashes/src/lib.rt build/compiler/cli/source-hash/src/lib.rt)
+          arc="$RATTLE_LAB_BASE/transfer/checkpoint-1.tar.zst"
+          test -n "$EXPECTED" && [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED" "$arc" | sha256sum -c -
+          # Exact ordered allowlist; only plain files from this run's producer. Limit expansion.
+          allowed=(build/stage1/bootstrap "${generated[@]}" MEMBERS provenance notices.tar.zst)
+          diff <(printf '%s\n' "${allowed[@]}") <(tar -I zstd -tf "$arc")
+          tar --numeric-owner -I zstd -tvf "$arc" | awk '$1 !~ /^-/ || $3 !~ /^[0-9]+$/ {bad=1} {bytes+=$3} END {exit (bad || bytes>524288000)}'
+          tar -I zstd --no-same-owner -xf "$arc" -- "${allowed[@]}"
+          test -x build/stage1/bootstrap
+          sha256sum --strict --check MEMBERS
+          diff <(printf '%s\n' "$PIN" "$GITHUB_RUN_ID" 1) provenance
+          mv notices.tar.zst "$RATTLE_LAB_BASE/output/"
+          mkdir -p build/stage{2,3,4,5}
+          bootstrap/mounts/generate.sh
+          echo "Stage 1 checkpoint hash, origin and permissions verified in fresh VM: $(date -u +%FT%TZ)"
+      - name: Run official Stage 2 with restored Stage 1
+        run: |
+          remaining=$((BUILD_START + 300*60 - $(date +%s)))
+          (( remaining > 0 )) || { echo "Local safety cutoff reached; no incomplete outputs are promoted."; exit 1; }
+          timeout --signal=TERM --kill-after=45s "${remaining}s" bash -euo pipefail -s <<'BUILD_STEP'
+          cd "$ROOT"
+          export CARGO_NET_OFFLINE=true
+          source bootstrap/steps.sh
+          echo "Stage 2 $(date -u +%FT%TZ)"
+          compile_with_prover build/stage1/bootstrap build/stage2
+          build_image
+          link build/stage1/bootstrap build/stage2 rattle --image "$image"
+          require_plain_files build/stage2/rattle "$image"
+          test -x build/stage2/rattle
+          echo "Stage 2 finished $(date -u +%FT%TZ)"
+          BUILD_STEP
+      - name: Pack Stage 2 rescue checkpoint if within size reserve
+        id: pack2
+        continue-on-error: true
+        env:
+          STAGE: "2"
+        timeout-minutes: 6
+        run: |
+          cd "$ROOT"
+          generated=(build/compiler/backend/abi/tables/listings/src/lib.rt build/compiler/proving/logic-hashes/src/lib.rt build/compiler/cli/source-hash/src/lib.rt)
+          if [[ "$STAGE" == 1 ]]; then payload=(build/stage1/bootstrap); else payload=(build/stage2/rattle build/cargo/x86_64-unknown-linux-musl/release/image); fi
+          out="$RATTLE_LAB_BASE/output"
+          printf '%s\n' "$PIN" "$GITHUB_RUN_ID" "$STAGE" > "$out/provenance"
+          files=("${payload[@]}" "${generated[@]}")
+          for f in "${files[@]}"; do test ! -L "$f" && test -f "$f" && test -s "$f" || exit 1; done
+          test -x "${payload[0]}"
+          test -s "$out/notices.tar.zst"
+          sha256sum "${files[@]}" > "$out/MEMBERS"
+          tar --no-recursion --owner=0 --group=0 --numeric-owner -I 'zstd -3 -T2' -cf "$out/checkpoint-$STAGE.tar.zst" "${files[@]}" -C "$out" MEMBERS provenance notices.tar.zst
+          arc="$out/checkpoint-$STAGE.tar.zst"
+          size=$(stat -c %s "$arc")
+          (( size <= 125829120 )) || { echo "Checkpoint is $size bytes, beyond the 120 MiB limit; not uploaded."; exit 1; }
+          hash=$(sha256sum "$arc" | cut -d' ' -f1)
+          printf 'sha=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+          echo "Stage $STAGE checkpoint: $size bytes, sha256=$hash, $(date -u +%FT%TZ)."
+          df -h "$ROOT"
+      - name: Upload completed stage 2 checkpoint
+        if: steps.pack2.outcome == 'success'
+        id: up2
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rattle-stage2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RATTLE_LAB_BASE }}/output/checkpoint-2.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          archive: true
+      - name: Display Stage 2 backup status
+        env:
+          PACKING: ${{ steps.pack2.outcome }}
+          UPLOAD: ${{ steps.up2.outcome }}
+        run: |
+          echo "Stage 2 backup: packaging=$PACKING, upload=$UPLOAD"
+          [[ "$PACKING" == success && "$UPLOAD" == success ]] || echo "::warning::Stage 2 rescue artifact unavailable; Stage 1 remains independently saved."
+      - name: Build Stages 3 to 5 and verify official directory and binary agreement
+        run: |
+          remaining=$((BUILD_START + 327*60 - $(date +%s)))
+          (( remaining > 0 )) || { echo "Local safety cutoff reached; no incomplete outputs are promoted."; exit 1; }
+          timeout --signal=TERM --kill-after=45s "${remaining}s" bash -euo pipefail -s <<'BUILD_STEP'
+          cd "$ROOT"
+          export CARGO_NET_OFFLINE=true
+          source bootstrap/steps.sh
+          echo "Stage 3 $(date -u +%FT%TZ)"
+          optimize build/stage2/rattle build/stage3
+          link build/stage2/rattle build/stage3 rattle --image "$image"
+          for stage in 4 5; do
+            echo "Stage $stage $(date -u +%FT%TZ)"
+            optimize "build/stage$((stage-1))/rattle" "build/stage$stage" -O3 --profile compiler/cli/rattle/profile.txt
+            link "build/stage$((stage-1))/rattle" "build/stage$stage" rattle --image "$image"
+          done
+          diff --recursive --brief build/stage4 build/stage5
+          require_plain_files build/stage4/rattle build/stage5/rattle
+          install build/stage5/rattle build/rattle
+          printf '%s  %s\n' "$WANTED" build/rattle | sha256sum --check --strict -
+          printf '%s\n' "$WANTED" > "$RATTLE_LAB_BASE/output/compiler.sha256"
+          timeout 30s build/rattle --help > "$RATTLE_LAB_BASE/output/compiler-help.txt"
+          test -s "$RATTLE_LAB_BASE/output/compiler-help.txt"
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]]
+          echo "Stage 4/5 directories match, pinned final compiler verified $(date -u +%FT%TZ)"
+          BUILD_STEP
+      - name: Prove the pinned compiler runs the upstream cat sample
+        timeout-minutes: 18
+        run: |
+          bash scripts/hosted.sh smoke
+      - name: Assemble final verified toolkit and include official notices
+        timeout-minutes: 6
+        run: |
+          bash scripts/hosted.sh pack
+          out="$RATTLE_LAB_BASE/output"
+          # Package tar and checksum from the repository packer plus the complete official license tree.
+          test -s "$out/notices.tar.zst"
+          cd "$out"; sha256sum --strict --check rattle-linux-x64.tar.zst.sha256
+          test $(( $(stat -c%s rattle-linux-x64.tar.zst) + $(stat -c%s notices.tar.zst) )) -le 125829120
+          sha256sum notices.tar.zst > notices.tar.zst.sha256
+      - name: Save verified compiler and complete official notices for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rattle-verified-toolkit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.RATTLE_LAB_BASE }}/output/rattle-linux-x64.tar.zst
+            ${{ env.RATTLE_LAB_BASE }}/output/rattle-linux-x64.tar.zst.sha256
+            ${{ env.RATTLE_LAB_BASE }}/output/notices.tar.zst
+            ${{ env.RATTLE_LAB_BASE }}/output/notices.tar.zst.sha256
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          archive: true
+      - name: Release disposable swap
+        if: always()
+        timeout-minutes: 2
+        run: bash scripts/hosted.sh cleanup
