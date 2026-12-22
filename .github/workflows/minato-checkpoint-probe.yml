@@ -1,0 +1,138 @@
+name: Rattle short save and restore probe
+on:
+  workflow_dispatch:
+
+# New experiment only: no caches, secrets, release, swap or Rattle compilation.
+permissions: {}
+concurrency:
+  group: minato-short-probe
+  cancel-in-progress: false
+env:
+  PIN: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  LOCK_BLOB: ea385ff15b282b24dc43e396b44bb9dab0989c52
+  TC: nightly-2026-08-15
+  TARGET: x86_64-unknown-linux-musl
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  save:
+    if: github.repository == 'codewiz0/rattle-actions-lab' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.pack.outputs.sha }}
+      boot: ${{ steps.pack.outputs.boot }}
+    steps:
+      - name: Build tiny musl fixture and seal a bounded allowlist
+        id: pack
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test "$(uname -m)" = x86_64 && grep -qw avx2 /proc/cpuinfo
+          mkdir probe-a
+          cd probe-a
+          rustup toolchain install "$TC" --profile minimal --target "$TARGET"
+          rustc +"$TC" -Vv
+          cat > probe.rs <<'RS'
+          fn main() { println!("minato:{}:{}", env!("PIN"), env!("GITHUB_RUN_ID")); }
+          RS
+          rustc +"$TC" --target "$TARGET" -C opt-level=z -C panic=abort -C strip=symbols probe.rs -o probe
+          chmod 755 probe
+          test "$(./probe)" = "minato:$PIN:$GITHUB_RUN_ID"
+          printf '%s\n' "$PIN" "$LOCK_BLOB" "$TC" "$TARGET" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > manifest
+          tar -czf ../checkpoint.tgz -- probe manifest
+          size=$(stat -c%s ../checkpoint.tgz)
+          test "$size" -le 524288
+          read -r sha _ < <(sha256sum ../checkpoint.tgz)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "boot=$(sha256sum /proc/sys/kernel/random/boot_id | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "Archive: $size bytes, sha256=$sha; only probe and manifest."
+      - name: Save current run artifact for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkpoint.tgz
+          retention-days: 1
+          archive: true
+          compression-level: 0
+          if-no-files-found: error
+
+  restore:
+    needs: save
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Restore only the exact artifact of this run and attempt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/delivery
+      - name: Verify provenance, archive, executable bit and actual output on new VM
+        env:
+          EXPECTED_SHA: ${{ needs.save.outputs.sha }}
+          PREVIOUS_BOOT: ${{ needs.save.outputs.boot }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64 && grep -qw avx2 /proc/cpuinfo
+          test "$(sha256sum /proc/sys/kernel/random/boot_id | cut -d' ' -f1)" != "$PREVIOUS_BOOT"
+          cd "$RUNNER_TEMP/delivery"
+          printf '%s  checkpoint.tgz\n' "$EXPECTED_SHA" | sha256sum -c -
+          test "$(stat -c%s checkpoint.tgz)" -le 524288
+          mkdir payload
+          python3 - <<'PY'
+          import tarfile
+          with tarfile.open('checkpoint.tgz','r:gz') as t:
+              members=t.getmembers()
+              assert [m.name for m in members]==['probe','manifest']
+              assert all(m.isfile() and m.size <= 2_097_152 for m in members)
+              assert members[0].mode & 0o777 == 0o755
+              t.extractall('payload', members=members, filter='data')
+          PY
+          cd payload
+          printf '%s\n' "$PIN" "$LOCK_BLOB" "$TC" "$TARGET" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | cmp - manifest
+          test -x probe
+          actual=$(./probe)
+          test "$actual" = "minato:$PIN:$GITHUB_RUN_ID"
+          echo "Restored executable output: $actual"
+      - name: Cold locked fetch and offline Rattle image dependency resolution (no build)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git init -q upstream
+          cd upstream
+          git remote add origin https://github.com/anthropics/rattle.git
+          git sparse-checkout init --cone
+          git sparse-checkout set antt rattle/bootstrap/image rattle/compiler/antt-facade
+          git fetch --quiet --filter=blob:none --depth=1 origin "$PIN"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$PIN"
+          test "$(git hash-object antt/Cargo.lock)" = "$LOCK_BLOB"
+          grep -Fq "channel = \"$TC\"" antt/rust-toolchain.toml
+          rustup toolchain install "$TC" --profile minimal --target "$TARGET"
+          export CARGO_HOME="$RUNNER_TEMP/probe-empty-cargo"
+          mkdir "$CARGO_HOME"
+          cargo +"$TC" fetch --locked --manifest-path antt/Cargo.toml
+          # Match upstream lay_out_image; no stages, shims or generated compiler.
+          mkdir -p rattle/build/cargo/image
+          cp rattle/bootstrap/image/{Cargo.toml,*.rs} antt/Cargo.lock rattle/build/cargo/image/
+          ln -s ../../../../antt rattle/build/cargo/image/antt
+          ln -s ../../../compiler/antt-facade rattle/build/cargo/image/facade
+          export CARGO_NET_OFFLINE=true
+          image=rattle/build/cargo/image/Cargo.toml
+          cargo +"$TC" metadata --offline --filter-platform "$TARGET" --format-version 1 --manifest-path "$image" > "$RUNNER_TEMP/image-meta.json"
+          cargo +"$TC" metadata --locked --offline --filter-platform "$TARGET" --format-version 1 --manifest-path "$image" > /dev/null
+          python3 - <<'PY'
+          import json,os,pathlib,tomllib
+          def externals(path):
+              pkgs=tomllib.loads(pathlib.Path(path).read_text())['package']
+              return {(p['name'],p['version'],p['source'],p.get('checksum')) for p in pkgs if 'source' in p}
+          src=externals('antt/Cargo.lock')
+          image=externals('rattle/build/cargo/image/Cargo.lock')
+          assert image and image <= src
+          m=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'image-meta.json').read_text())
+          assert m['resolve']['nodes']
+          print(f"{len(src)} locked external packages; {len(image)} in image lock (all match); {len(m['resolve']['nodes'])} offline resolved nodes")
+          PY
+          echo 'PASS: pinned source + image dependencies resolved offline; Rattle compiler not built.'
